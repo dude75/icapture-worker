@@ -29,6 +29,39 @@ logger = logging.getLogger("app")
 
 _INIT_SCRIPT_PATH = Path(__file__).with_name("browser_init.js")
 
+# Jitsi prejoin / toolbar strings differ by locale (meet.realweb.ru is Russian).
+_RE_JITSI_JOIN_BTN = re.compile(
+    r"^(join meeting|join without audio|"
+    r"присоединиться к встрече|присоединиться без аудио)$",
+    re.I,
+)
+_RE_JITSI_DISPLAY_NAME = re.compile(
+    r"enter your name|your name|введите.*имя|отображаемое имя",
+    re.I,
+)
+_RE_JITSI_MIC_LIVE = re.compile(r"^(mute microphone|выключить микрофон)$", re.I)
+_RE_JITSI_MIC_MUTED = re.compile(r"^(unmute microphone|включить микрофон)$", re.I)
+
+_IN_MEETING_DOM_JS = """
+() => {
+  let joined = false;
+  try {
+    joined = window.APP?.conference?.isJoined?.() === true;
+  } catch (_err) {
+    joined = false;
+  }
+  const leave =
+    document.querySelector('[data-testid="toolbar-button-hangup"]') ||
+    document.querySelector('button[aria-label*="Leave the meeting"]') ||
+    document.querySelector('button[aria-label*="Завершить звонок"]');
+  const testReady = document.querySelector('[data-testid="icapture-test-ready"]');
+  return {
+    sinks: window.__icapture?.sinkCount?.() ?? 0,
+    inMeeting: Boolean(joined || leave || testReady),
+  };
+}
+"""
+
 # Installed after join; polled from wait_for_disconnect().
 _DISCONNECT_WATCH_JS = """
 () => {
@@ -102,7 +135,9 @@ _DISCONNECT_WATCH_JS = """
       // ignore
     }
     return Boolean(
-      document.querySelector('button[aria-label*="Leave the meeting"]') ||
+      document.querySelector('[data-testid="toolbar-button-hangup"]') ||
+        document.querySelector('button[aria-label*="Leave the meeting"]') ||
+        document.querySelector('button[aria-label*="Завершить звонок"]') ||
         document.querySelector('[data-testid="icapture-test-ready"]'),
     );
   };
@@ -263,13 +298,20 @@ class BrowserCaptureSession:
                 gum_fallback=self.settings.TELEMOST_GUM_FALLBACK,
             )
         else:
-            await self._context.add_init_script(_load_init_script())  # type: ignore[union-attr]
+            await prepare_media_capture_scripts(
+                self._context,
+                capture_init_js=_load_init_script(),
+                gum_fallback=self.settings.TELEMOST_GUM_FALLBACK,
+            )
         self._page = await self._context.new_page()  # type: ignore[union-attr]
-        if self._is_telemost():
-            origin = telemost_capture.telemost_origin(self._guest_meeting_url())
-            await grant_origin_media_permissions(self._context, origin)
-            if self.settings.TELEMOST_CDP_GRANT:
-                await grant_origin_media_permissions_cdp(self._page, origin)
+        origin = (
+            telemost_capture.telemost_origin(self._guest_meeting_url())
+            if self._is_telemost()
+            else f"https://{self.meeting_host}"
+        )
+        await grant_origin_media_permissions(self._context, origin)
+        if self.settings.TELEMOST_CDP_GRANT:
+            await grant_origin_media_permissions_cdp(self._page, origin)
 
         url = self._navigate_url()
         await self._page.goto(url, wait_until="domcontentloaded", timeout=60_000)  # type: ignore[union-attr]
@@ -349,40 +391,22 @@ class BrowserCaptureSession:
 
     async def _prejoin_visible(self, page) -> bool:
         try:
-            join = page.get_by_role(
-                "button", name=re.compile(r"^(join meeting|join without audio)$", re.I)
-            )
+            join = page.get_by_role("button", name=_RE_JITSI_JOIN_BTN)
             if await join.first.is_visible(timeout=400):
                 return True
         except Exception:
             pass
         try:
-            field = page.get_by_placeholder(re.compile(r"enter your name", re.I))
+            field = page.get_by_placeholder(_RE_JITSI_DISPLAY_NAME)
+            if await field.first.is_visible(timeout=400):
+                return True
+            field = page.get_by_label(_RE_JITSI_DISPLAY_NAME)
             return await field.first.is_visible(timeout=400)
         except Exception:
             return False
 
     async def _in_meeting(self, page) -> bool:
-        stats = await page.evaluate(
-            """() => {
-              let joined = false;
-              try {
-                joined = window.APP?.conference?.isJoined?.() === true;
-              } catch (_err) {
-                joined = false;
-              }
-              const leave = document.querySelector(
-                'button[aria-label*="Leave the meeting"]'
-              );
-              const testReady = document.querySelector(
-                '[data-testid="icapture-test-ready"]'
-              );
-              return {
-                sinks: window.__icapture?.sinkCount?.() ?? 0,
-                inMeeting: Boolean(joined || leave || testReady),
-              };
-            }"""
-        )
+        stats = await page.evaluate(_IN_MEETING_DOM_JS)
         return bool(stats.get("inMeeting"))
 
     async def _save_join_debug(self, page, tag: str) -> None:
@@ -412,8 +436,8 @@ class BrowserCaptureSession:
 
     async def _fill_prejoin_name(self, page, name: str) -> None:
         candidates = [
-            page.get_by_placeholder(re.compile(r"enter your name", re.I)),
-            page.get_by_label(re.compile(r"your name", re.I)),
+            page.get_by_placeholder(_RE_JITSI_DISPLAY_NAME),
+            page.get_by_label(_RE_JITSI_DISPLAY_NAME),
             page.locator('input[data-testid="prejoin.display-name"]'),
             page.locator("#premeeting-name-input"),
         ]
@@ -430,17 +454,13 @@ class BrowserCaptureSession:
         """Bot must not send audio — click Mute if the track is live."""
         for _ in range(4):
             try:
-                unmute = page.get_by_role(
-                    "button", name=re.compile(r"^unmute microphone$", re.I)
-                )
+                unmute = page.get_by_role("button", name=_RE_JITSI_MIC_MUTED)
                 if await unmute.first.is_visible(timeout=300):
                     return
             except Exception:
                 pass
             try:
-                mute = page.get_by_role(
-                    "button", name=re.compile(r"^mute microphone$", re.I)
-                )
+                mute = page.get_by_role("button", name=_RE_JITSI_MIC_LIVE)
                 if await mute.first.is_visible(timeout=300):
                     await mute.first.click(timeout=3000)
                     await asyncio.sleep(0.25)
@@ -461,8 +481,7 @@ class BrowserCaptureSession:
 
     async def _click_prejoin_join(self, page) -> None:
         candidates = [
-            page.get_by_role("button", name=re.compile(r"^join meeting$", re.I)),
-            page.get_by_role("button", name=re.compile(r"join without audio", re.I)),
+            page.get_by_role("button", name=_RE_JITSI_JOIN_BTN),
             page.locator('button[data-testid="prejoin.joinMeeting"]'),
             page.locator('button[data-testid="lobby.joinButton"]'),
             page.locator("#prejoin-join-button"),
